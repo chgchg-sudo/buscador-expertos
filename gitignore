@@ -1,0 +1,8 @@
+# NUNCA subir datos ni claves a GitHub
+*.xlsx
+*.xls
+*.csv
+datos_privados/
+resultados_portal/
+.streamlit/secrets.toml
+__pycache__/

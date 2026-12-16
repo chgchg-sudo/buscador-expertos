@@ -314,6 +314,14 @@ def panel_admin():
             time.sleep(1.5)
             st.error("Contraseña incorrecta.")
             return
+        import importlib.util
+        paquetes = {m: importlib.util.find_spec(m) is not None
+                    for m in ("openpyxl", "sentence_transformers", "torch")}
+        st.caption("Paquetes instalados: " + " · ".join(f"{m} {'✔' if ok else '✘'}" for m, ok in paquetes.items()))
+        if not all(paquetes.values()):
+            st.warning("Faltan paquetes: Streamlit no ha instalado bien requirements.txt (revisa que esté en la "
+                       "raíz del repositorio y reinicia la app). Sin ellos no se puede leer el Excel ni "
+                       "funciona la búsqueda semántica.")
         archivo = st.file_uploader("Excel de investigadores", type=["xlsx"])
         if archivo and st.button("Publicar Excel", type="primary"):
             contenido = archivo.getvalue()

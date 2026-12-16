@@ -318,9 +318,10 @@ def panel_admin():
         if archivo and st.button("Publicar Excel", type="primary"):
             contenido = archivo.getvalue()
             try:
-                cols = set(pd.read_excel(io.BytesIO(contenido), nrows=1).columns)
-            except Exception:
-                st.error("No puedo leer ese Excel.")
+                cols = set(pd.read_excel(io.BytesIO(contenido), nrows=1, engine="openpyxl").columns)
+            except Exception as ex:   # solo lo ve el administrador
+                st.error(f"No puedo leer ese Excel. Detalle técnico: {type(ex).__name__}: {ex}")
+                st.caption(f"Tamaño recibido: {len(contenido):,} bytes · empieza por: {contenido[:4]!r}")
                 return
             faltan = {"Nombre", "Temáticas"} - cols
             if faltan:

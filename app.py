@@ -1,8 +1,9 @@
 """
 Buscador de expertos por temática (Streamlit) · búsqueda semántica multilingüe.
 
-· Busca sobre las categorías (temáticas) de cada investigador y afina el resultado
-  con sus palabras clave, combinando ambas.
+· Busca sobre las categorías (temáticas) de cada investigador, que se eligen de una lista.
+  Las palabras clave solo se consultan cuando se buscan VARIOS términos y alguno no coincide
+  exactamente con una categoría.
 · Entiende otros idiomas y combinaciones («ecología, contaminación, ríos»).
 · Cada ficha enlaza con el perfil del Portal Científico y con las Páginas Blancas de
   la UAM (para localizar al investigador). El correo no se muestra.
@@ -138,7 +139,7 @@ def construir_base(contenido, modelo):
     pos = {t: n for n, t in enumerate(textos)}
     E = vectores(modelo, textos) if textos else np.zeros((0, 384))
     base["E"], base["textos"] = E, textos
-    base["E_perfil"] = vectores(modelo, ["; ".join(d["_tem"] + d["_kw"])[:1000] or "-" for d in datos])
+    base["E_perfil"] = vectores(modelo, ["; ".join(d["_tem"])[:1000] or "-" for d in datos])
     for d in datos:
         for clave, lista in (("c", d["_tem"]), ("k", d["_kw"])):
             idx = np.array([pos[t] for t in lista], dtype=int)
@@ -175,12 +176,8 @@ def partes_consulta(q):
     return [t.strip() for t in trozos if t.strip()] or [q.strip()]
 
 
-def literal(d, toks):
-    return any(all(k in t for k in toks) for t in d["_tn"] + d["_kn"])
-
-
 def mejor_combinacion(sc, G):
-    """Mejor coincidencia de cada combinación buscada con un término o una pareja de términos."""
+    """Mejor coincidencia de cada combinación buscada con una categoría o una pareja de categorías."""
     sueltos = sc.max(axis=1)
     if sc.shape[1] < 2:
         return sueltos
@@ -189,74 +186,87 @@ def mejor_combinacion(sc, G):
     return np.maximum(sueltos, parejas.max(axis=1))
 
 
-def puntuar_conjunto(Sp, Sc, idx, G, hay_combos):
-    if not len(idx):
-        return None, None, None
-    sp = Sp[:, idx]
-    mejor = sp.max(axis=1)
-    cobertura = 0.7 * mejor.mean() + 0.3 * mejor.min()          # premia cubrir TODOS los términos
-    comb = mejor_combinacion(Sc[:, idx], G).mean() if hay_combos else cobertura
-    return 0.6 * cobertura + 0.4 * comb, sp, mejor
+def en_lista(toks, normalizados):
+    return any(all(w in x for w in toks) for x in normalizados)
 
 
-def buscar(base, texto, umbral, maximo):
-    """Devuelve (resumen, lista de resultados). Cada resultado es un dict."""
+def buscar(base, terminos, umbral, maximo):
+    """Busca por categorías. Las palabras clave solo se consultan cuando hay VARIOS
+    términos y alguno no coincide exactamente con una categoría del investigador."""
     datos, modelo = base["datos"], cargar_modelo()
-    if modelo is None or base["E"] is None:                       # modo literal
-        toks = norm(texto).split()
-        res = [{"d": d, "score": None, "why": [], "hc": frozenset(), "hk": frozenset()}
-               for d in datos if literal(d, toks)]
-        return f"**{len(res)}** investigadores con la temática «{texto}»", res
+    k, multi = len(terminos), len(terminos) >= 2
+    tn = [norm(t) for t in terminos]
+    tk = [t.split() for t in tn]
+    nota = " Las palabras clave se usan solo para los términos que no coinciden con una categoría." if multi else ""
+    cab = f"términos: {' + '.join(terminos)}" if multi else f"«{terminos[0]}»"
 
-    partes = partes_consulta(texto)[:6]
-    combos = [", ".join(c) for c in itertools.combinations(partes, 2)]
-    if len(partes) > 2:
-        combos.append(", ".join(partes))
-    V = vectores(modelo, partes + combos + [texto])
-    k, c = len(partes), len(combos)
+    if modelo is None or base["E"] is None:                       # modo literal
+        res = []
+        for d in datos:
+            hc, hk, ok = set(), set(), True
+            for toks in tk:
+                en_c = [x for x, xn in zip(d["_tem"], d["_tn"]) if all(w in xn for w in toks)]
+                en_k = [x for x, xn in zip(d["_kw"], d["_kn"]) if all(w in xn for w in toks)] if multi and not en_c else []
+                if en_c:
+                    hc.update(en_c)
+                elif en_k:
+                    hk.update(en_k)
+                else:
+                    ok = False
+                    break
+            if ok:
+                res.append({"d": d, "score": None, "why": [], "hc": hc, "hk": hk})
+        return f"**{len(res)}** investigadores ({cab}).{nota}", res
+
+    combos = [", ".join(c) for c in itertools.combinations(terminos, 2)] if multi else []
+    if k > 2:
+        combos.append(", ".join(terminos))
+    c = len(combos)
+    V = vectores(modelo, terminos + combos + [", ".join(terminos)])
     Sp = V[:k] @ base["E"].T                       # cada término buscado vs. cada categoría/palabra clave
-    Sc = V[k:k + c] @ base["E"].T if c else None   # cada combinación buscada
+    Sc = V[k:k + c] @ base["E"].T if c else None
     prof = base["E_perfil"] @ V[-1]
-    tk = [norm(p).split() for p in partes]
 
     res = []
     for i, d in enumerate(datos):
-        s_cat, sp_c, mej_c = puntuar_conjunto(Sp, Sc, d["_ic"], d["_Gc"], c)
-        s_kw, sp_k, mej_k = puntuar_conjunto(Sp, Sc, d["_ik"], d["_Gk"], c)
-        if s_cat is None and s_kw is None:
+        ic, ik = d["_ic"], d["_ik"]
+        usar_kw = multi and len(ik) > 0
+        if not len(ic) and not usar_kw:
             continue
-        if s_cat is None:
-            s_cat = 0.8 * s_kw                      # sin categorías: solo cuentan las palabras clave
-        if s_kw is None:
-            s_kw = s_cat                            # sin palabras clave: ni suman ni restan
-        mezcla = 0.65 * s_cat + 0.35 * s_kw         # categorías mandan; palabras clave afinan
-        exacta = sum(any(all(w in t for w in toks) for t in d["_tn"] + d["_kn"]) for toks in tk) / k
-        score = min(1.0, 0.75 * mezcla + 0.25 * prof[i] + 0.15 * exacta)
+        sp_c = Sp[:, ic] if len(ic) else None
+        exacto = np.array([t in set(d["_tn"]) for t in tn])
+        mej_c = sp_c.max(axis=1) if sp_c is not None else np.zeros(k)
+        mej_c = np.where(exacto, 1.0, mej_c)
+        sp_k = Sp[:, ik] if usar_kw else None
+        mej_k = sp_k.max(axis=1) if usar_kw else np.zeros(k)
+        if usar_kw:                                  # palabras clave: solo para lo que no es una categoría exacta
+            usa = (~exacto) & (mej_k > mej_c)
+            mejor = np.where(exacto, 1.0, np.maximum(mej_c, mej_k))
+        else:
+            usa, mejor = np.zeros(k, bool), mej_c
+        cobertura = 0.7 * mejor.mean() + 0.3 * mejor.min()      # premia cubrir TODOS los términos
+        comb = mejor_combinacion(Sc[:, ic], d["_Gc"]).mean() if (c and len(ic)) else cobertura
+        lit = [en_lista(toks, d["_tn"]) or (usar_kw and en_lista(toks, d["_kn"])) for toks in tk]
+        score = min(1.0, 0.75 * (0.6 * cobertura + 0.4 * comb) + 0.25 * prof[i] + 0.15 * (sum(lit) / k))
+        if not len(ic):
+            score *= 0.8                                          # sin categorías: solo palabras clave
         if score < umbral:
             continue
         why = []
         for j in range(k):
-            fila = [partes[j], None, 0.0, None, 0.0]
-            if sp_c is not None:
-                n = int(sp_c[j].argmax())
-                fila[1], fila[2] = d["_tem"][n], float(mej_c[j])
-            if sp_k is not None:
-                n = int(sp_k[j].argmax())
-                fila[3], fila[4] = d["_kw"][n], float(mej_k[j])
-            why.append(fila)
-        hc = {t for n, t in enumerate(d["_tem"]) if (sp_c is not None and sp_c[:, n].max() >= 0.6)
-              or any(all(w in d["_tn"][n] for w in toks) for toks in tk)}
-        hk = {t for n, t in enumerate(d["_kw"]) if (sp_k is not None and sp_k[:, n].max() >= 0.6)
-              or any(all(w in d["_kn"][n] for w in toks) for toks in tk)}
+            ct = d["_tem"][int(sp_c[j].argmax())] if sp_c is not None else None
+            if exacto[j]:
+                ct = d["_tem"][d["_tn"].index(tn[j])]
+            kt = d["_kw"][int(sp_k[j].argmax())] if usar_kw else None
+            why.append((terminos[j], ct, float(mej_c[j]), kt, float(mej_k[j]), bool(usa[j])))
+        hc = {t for n, t in enumerate(d["_tem"]) if d["_tn"][n] in tn
+              or (sp_c is not None and sp_c[:, n].max() >= 0.6) or any(all(w in d["_tn"][n] for w in toks) for toks in tk)}
+        hk = {t for n, t in enumerate(d["_kw"]) if usar_kw and any(usa[j] and sp_k[j, n] >= 0.6 for j in range(k))}
         res.append({"d": d, "score": score, "why": why, "hc": hc, "hk": hk})
     res.sort(key=lambda r: -r["score"])
     res = res[:int(maximo)]
 
-    cerca = Sp.max(axis=0)
-    cercanas = [base["textos"][j] for j in np.argsort(-cerca)[:8]] if cerca.size else []
-    resumen = (f"**{len(res)}** investigadores afines a «{texto}»"
-               + (f" (términos: {' + '.join(partes)}; se comparan también sus combinaciones)" if k > 1 else "")
-               + (f"\n\nTérminos más cercanos en el portal: {', '.join(cercanas)}" if cercanas else ""))
+    resumen = f"**{len(res)}** investigadores afines a {cab}.{nota}"
     return resumen, res
 
 
@@ -281,13 +291,14 @@ def ficha(r):
     why = ""
     if r["why"]:
         lineas = []
-        for p, ct, cs, kt, ks in r["why"]:
-            partes = []
-            if ct and cs >= 0.4:
-                partes.append(f"categoría «{e(ct)}» ({cs:.0%})")
-            if kt and ks >= 0.4:
-                partes.append(f"palabra clave «{e(kt)}» ({ks:.0%})")
-            lineas.append(f"{e(p)} → " + (" · ".join(partes) if partes else "sin coincidencia clara"))
+        for p, ct, cs, kt, ks, usa in r["why"]:
+            if usa:
+                txt = f"palabra clave «{e(kt)}» ({ks:.0%})"
+            elif ct and cs >= 0.4:
+                txt = f"categoría «{e(ct)}» ({cs:.0%})"
+            else:
+                txt = "sin coincidencia clara"
+            lineas.append(f"{e(p)} → {txt}")
         why = '<div class="why"><b>Coincidencias:</b> ' + "; ".join(lineas) + "</div>"
     url_portal = d.get("iPublic") or (URL_PORTAL.format(d["idImarina"]) if d.get("idImarina") else "")
     perfil = ((f'<a class="perfil" href="{e(url_portal)}" target="_blank">Perfil en el Portal Científico ↗</a>'
@@ -335,7 +346,19 @@ def panel_admin():
             if faltan:
                 st.error(f"Faltan columnas: {', '.join(sorted(faltan))}")
                 return
-            guardar_datos(contenido)
+            try:
+                guardar_datos(contenido)
+            except requests.HTTPError as ex:
+                codigo = ex.response.status_code if ex.response is not None else "?"
+                ayuda = {401: "el token no es válido o ha caducado", 403: "el token no tiene permiso «Contents: Read and write» sobre ese repositorio",
+                         404: "no encuentro el repositorio, la rama o el token no tiene acceso a él",
+                         409: "conflicto al guardar; inténtalo de nuevo", 422: "datos rechazados (¿rama incorrecta?)"}.get(codigo, "error de GitHub")
+                st.error(f"GitHub rechazó el guardado (código {codigo}): {ayuda}. "
+                         "Revisa GITHUB_TOKEN, GITHUB_DATA_REPO y GITHUB_DATA_BRANCH en los secretos.")
+                return
+            except Exception as ex:
+                st.error(f"No se pudo guardar el Excel: {type(ex).__name__}: {ex}")
+                return
             datos_bytes.clear()
             preparar.clear()
             st.success("Excel publicado. Solo es visible para esta aplicación.")
@@ -370,29 +393,39 @@ if st.query_params.get("admin"):
     panel_admin()
 
 st.title("Buscador de expertos por temática")
-base = obtener_base()
+try:
+    base = obtener_base()
+except Exception as ex:
+    st.error("No se ha podido leer la base de datos privada. Inténtalo más tarde.")
+    if st.query_params.get("admin"):
+        st.caption(f"Detalle (solo administrador): {type(ex).__name__}: {ex}")
+    st.stop()
 if base is None:
     st.info("La base de investigadores todavía no está cargada.")
     st.stop()
 
-st.caption("Escribe en cualquier idioma y combina varios temas separándolos con comas. "
+st.caption("Elige una o varias categorías de la lista, o escribe temas en cualquier idioma separados por comas. "
            "Para localizar a un investigador en la UAM usa el enlace de Páginas Blancas de su ficha.")
-st.text_input("Temática", key="q", placeholder="cambio climático, biodiversity, ríos…")
-st.selectbox("…o elige de la lista (orden alfabético)", base["temas"], index=None,
-             key="lista", placeholder="Elige una temática",
-             on_change=lambda: st.session_state.update(q=st.session_state.lista or ""))
+st.multiselect("Categorías (orden alfabético)", base["temas"], key="cats",
+               placeholder="Elige una o varias categorías")
+st.text_input("…o escribe una o varias temáticas", key="q", placeholder="cambio climático, biodiversity, ríos…")
 with st.expander("Ajustes de búsqueda"):
     umbral = st.slider("Afinidad mínima", 0.2, 0.9, 0.45, 0.05)
     maximo = st.slider("Máximo de resultados", 5, 100, 30, 5)
 
-consulta = st.session_state.get("q", "").strip()
-if not consulta:
-    st.write(f"{len(base['datos'])} investigadores cargados. Escribe o elige una temática.")
+terminos = list(st.session_state.get("cats", []))
+texto_libre = st.session_state.get("q", "").strip()
+if texto_libre:
+    terminos += partes_consulta(texto_libre)
+vistos = set()
+terminos = [t for t in terminos if not (norm(t) in vistos or vistos.add(norm(t)))][:8]
+if not terminos:
+    st.write(f"{len(base['datos'])} investigadores cargados. Elige una categoría o escribe una temática.")
 else:
-    resumen, resultados = buscar(base, consulta, umbral, maximo)
+    resumen, resultados = buscar(base, terminos, umbral, maximo)
     st.markdown(resumen)
     if not resultados:
-        st.info("Ningún investigador supera la afinidad mínima. Bájala o prueba con otros términos.")
+        st.info("Ningún investigador coincide. Prueba con menos términos o baja la afinidad mínima.")
     for r in resultados:
         with st.container(border=True):
             st.markdown(ficha(r), unsafe_allow_html=True)
